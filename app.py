@@ -61,6 +61,14 @@ def match_guide(label: str):
     }
 
 
+def _extract_tensor(out):
+    if isinstance(out, dict):
+        return next(iter(out.values()))
+    if isinstance(out, (list, tuple)):
+        return out[0]
+    return out
+
+
 def _load_h5_datasets(h5_path: str):
     import h5py
 
@@ -134,46 +142,4 @@ def _assign_weights_carefully(model, h5_path: str):
                     break
             if chosen_idx is not None:
                 used_flat.add(chosen_idx)
-                matched.append(datasets[chosen_idx][1].astype(target.dtype))
-                any_hit = True
-            else:
-                matched.append(target)
-
-        if any_hit:
-            try:
-                layer.set_weights(matched)
-                stats["layers_matched"] += 1
-            except Exception as exc:
-                stats["load_error"] = str(exc)
-
-    walk_leaf(model)
-    return stats
-
-
-@st.cache_resource
-def load_local_keras_model(model_path: str, labels_path: str):
-    import tensorflow as tf
-    from keras.layers import DepthwiseConv2D, Dense, Dropout, GlobalAveragePooling2D
-
-    with open(labels_path, "r", encoding="utf-8") as f:
-        labels = [line.strip() for line in f.readlines() if line.strip()]
-    num_classes = len(labels) or 4
-
-    class CompatDepthwiseConv2D(DepthwiseConv2D):
-        def __init__(self, *args, **kwargs):
-            kwargs.pop("groups", None)
-            super().__init__(*args, **kwargs)
-
-    custom_objects = {"DepthwiseConv2D": CompatDepthwiseConv2D}
-    info = {"mode": "standard", "layers_matched": 0, "layers_total": 0, "error": ""}
-
-    try:
-        model = tf.keras.models.load_model(
-            model_path,
-            compile=False,
-            custom_objects=custom_objects,
-            safe_mode=False,
-        )
-        test_out = model(np.zeros((1, 224, 224, 3), dtype=np.float32), training=False)
-        test_arr = np.asarray(
-            next(iter(test_
+                matched.append(datasets
