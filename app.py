@@ -76,75 +76,81 @@ def _load_h5_datasets(h5_path: str):
     return datasets
 
 
-def _try_load_weights_into_model(model, h5_path: str) -> bool:
+def _assign_weights_carefully(model, h5_path: str):
     datasets = _load_h5_datasets(h5_path)
+    stats = {
+        "h5_datasets": len(datasets),
+        "layers_matched": 0,
+        "layers_total": 0,
+        "load_error": "",
+    }
     if not datasets:
-        return False
+        stats["load_error"] = "No datasets found inside keras_model.h5"
+        return stats
 
-    # Group datasets by parent group path
+    # Group datasets by immediate parent group
     groups = {}
     for full_name, arr in datasets:
-        parent = full_name.rsplit("/", 1)[0] if "/" in full_name else ""
-        groups.setdefault(parent, []).append(arr)
+        parent = full_name.rsplit("/", 1)[0] if "/" in full_name else full_name
+        groups.setdefault(parent, []).append((full_name, arr))
 
-    used_group_keys = set()
-    matched_any = False
+    used_groups = set()
+    used_flat = set()
 
-    def apply_to_leaf(layer):
-        nonlocal matched_any
+    def walk_leaf(layer):
+        sublayers = getattr(layer, "layers", None)
+        if sublayers:
+            for sub in sublayers:
+                walk_leaf(sub)
+            return
+
         w = layer.get_weights()
         if not w:
             return
+        stats["layers_total"] += 1
         shapes = [x.shape for x in w]
 
-        # 1. Exact layer name match
-        for g_key, g_arrays in groups.items():
-            if g_key in used_group_keys:
+        # Pass 1: Match full weight tuple by shape within an unused group
+        for g_key, g_items in groups.items():
+            if g_key in used_groups:
                 continue
-            g_shapes = [a.shape for a in g_arrays]
+            g_shapes = [item[1].shape for item in g_items]
             if g_shapes == shapes:
                 try:
-                    layer.set_weights([a.astype(t.dtype) for a, t in zip(g_arrays, w)])
-                    used_group_keys.add(g_key)
-                    matched_any = True
+                    layer.set_weights([item[1].astype(t.dtype) for item, t in zip(g_items, w)])
+                    used_groups.add(g_key)
+                    stats["layers_matched"] += 1
                     return
                 except Exception:
                     pass
 
-        # 2. Match individual arrays by shape
-        new_weights = []
-        used_flat = set()
-        all_items = [(gk, i, a) for gk, arrs in groups.items() for i, a in enumerate(arrs)]
+        # Pass 2: Match individual weight tensors by shape
+        matched = []
+        any_hit = False
         for target in w:
-            chosen = None
-            for idx, (gk, i, arr) in enumerate(all_items):
+            chosen_idx = None
+            for idx, (_, arr) in enumerate(datasets):
                 if idx in used_flat:
                     continue
                 if arr.shape == target.shape:
-                    chosen = (idx, arr)
+                    chosen_idx = idx
                     break
-            if chosen is not None:
-                used_flat.add(chosen[0])
-                new_weights.append(chosen[1].astype(target.dtype))
-                matched_any = True
+            if chosen_idx is not None:
+                used_flat.add(chosen_idx)
+                matched.append(datasets[chosen_idx][1].astype(target.dtype))
+                any_hit = True
             else:
-                new_weights.append(target)
+                matched.append(target)
 
-        try:
-            layer.set_weights(new_weights)
-        except Exception:
-            pass
+        if any_hit:
+            try:
+                layer.set_weights(matched)
+                stats["layers_matched"] += 1
+            except Exception as exc:
+                stats["load_error"] = str(exc)
 
-    def walk(layer):
-        sublayers = getattr(layer, "layers", None)
-        if sublayers:
-            for sub in sublayers:
-                walk(sub)
-        else:
-            apply_to_leaf(layer)
-
-    walk(model)
-    return matched_any
+    walk_leaf(model)
+    return stats
 
 
 @st.cache_resource
@@ -162,8 +168,8 @@ def load_local_keras_model(model_path: str, labels_path: str):
             super().__init__(*args, **kwargs)
 
     custom_objects = {"DepthwiseConv2D": CompatDepthwiseConv2D}
+    info = {"mode": "standard", "layers_matched": 0, "layers_total": 0, "error": ""}
 
-    # Attempt 1: Standard load_model
     try:
         model = tf.keras.models.load_model(
             model_path,
@@ -176,40 +182,47 @@ def load_local_keras_model(model_path: str, labels_path: str):
             next(iter(test_out.values())) if isinstance(test_out, dict) else (test_out[0] if isinstance(test_out, (list, tuple)) else test_out)
         )
         if np.isfinite(test_arr).all():
-            return model, labels, "standard"
-    except Exception:
-        pass
-
-    # Attempt 2: Rebuild MobileNetV2 + head and load saved H5 weights cleanly
-    try:
-        base = tf.keras.applications.MobileNetV2(
-            input_shape=(224, 224, 3),
-            include_top=False,
-            weights=None,
-        )
-        inputs = tf.keras.Input(shape=(224, 224, 3))
-        x = base(inputs, training=False)
-        x = GlobalAveragePooling2D()(x)
-        x = Dropout(0.2)(x)
-        x = Dense(128, activation="relu")(x)
-        outputs = Dense(num_classes, activation="softmax")(x)
-        rebuilt = tf.keras.Model(inputs, outputs)
-        _try_load_weights_into_model(rebuilt, model_path)
-        return rebuilt, labels, "rebuilt_mobilenetv2"
+            return model, labels, info
     except Exception as exc:
-        raise RuntimeError(f"Unable to load or rebuild Keras model: {exc}") from exc
+        info["error"] = str(exc)
+
+    # Fallback: Rebuild MobileNetV2 classifier head matching Teachable Machine structure
+    base = tf.keras.applications.MobileNetV2(
+        input_shape=(224, 224, 3),
+        include_top=False,
+        weights=None,
+    )
+    inputs = tf.keras.Input(shape=(224, 224, 3))
+    x = base(inputs, training=False)
+    x = GlobalAveragePooling2D()(x)
+    x = Dropout(0.2)(x)
+    x = Dense(100, activation="relu")(x)
+    outputs = Dense(num_classes, activation="softmax")(x)
+    rebuilt = tf.keras.Model(inputs, outputs)
+
+    w_stats = _assign_weights_carefully(rebuilt, model_path)
+    info["mode"] = "rebuilt_mobilenetv2"
+    info["layers_matched"] = w_stats["layers_matched"]
+    info["layers_total"] = w_stats["layers_total"]
+    if w_stats["load_error"]:
+        info["error"] = f"{info['error']} | {w_stats['load_error']}".strip(" |")
+    return rebuilt, labels, info
+
+
+def _normalize_tensor(out):
+    if isinstance(out, dict):
+        out = next(iter(out.values()))
+    elif isinstance(out, (list, tuple)):
+        out = out[0]
+    return out
 
 
 def run_keras_prediction(model, data: np.ndarray, num_classes: int) -> np.ndarray:
     import tensorflow as tf
 
     x = tf.convert_to_tensor(np.nan_to_num(np.asarray(data, dtype=np.float32), nan=0.0), dtype=tf.float32)
-
     out = model(x, training=False)
-    if isinstance(out, dict):
-        out = next(iter(out.values()))
-    elif isinstance(out, (list, tuple)):
-        out = out[0]
+    out = _normalize_tensor(out)
 
     probs = out.numpy() if hasattr(out, "numpy") else np.asarray(out, dtype=np.float32)
     probs = np.asarray(probs, dtype=np.float32)
@@ -223,7 +236,7 @@ def run_keras_prediction(model, data: np.ndarray, num_classes: int) -> np.ndarra
             probs = np.pad(probs, (0, num_classes - probs.size), mode="constant")
 
     if not np.isfinite(probs).all():
-        raise ValueError("Model output contained NaN/Inf values. Re-export the model from Teachable Machine or use the Live Teachable Machine URL tab.")
+        raise ValueError("Model output contained NaN/Inf values.")
 
     total = float(np.sum(probs))
     if np.any(probs < 0) or not np.isclose(total, 1.0, atol=1e-2):
@@ -300,9 +313,7 @@ with tab_python:
         else:
             try:
                 with st.spinner("Running prediction..."):
-                    model, class_names, load_mode = load_local_keras_model("keras_model.h5", "labels.txt")
-                    if load_mode != "standard":
-                        st.caption("Using rebuilt MobileNetV2 weight loader for Keras 3 compatibility.")
+                    model, class_names, load_info = load_local_keras_model("keras_model.h5", "labels.txt")
                     img_fit = ImageOps.fit(uploaded_img, (224, 224), Image.Resampling.LANCZOS)
                     data = np.ndarray(shape=(1, 224, 224, 3), dtype=np.float32)
                     data[0] = (np.asarray(img_fit).astype(np.float32) / 127.5) - 1
@@ -331,6 +342,9 @@ with tab_python:
                 for lbl, prob in ranked:
                     safe_val = float(np.clip(prob, 0.0, 1.0)) if np.isfinite(prob) else 0.0
                     st.progress(safe_val, text=f"{lbl} — {safe_val * 100:.1f}%")
+
+                with st.expander("Model Loader Status"):
+                    st.write(load_info)
 
                 st.session_state.history.insert(0, {
                     "Time": datetime.datetime.now().strftime("%H:%M:%S"),
@@ -407,14 +421,14 @@ with tab_tm_web:
             const top = prediction[0];
             const topMeta = binMeta(top.className);
             document.getElementById("top-result").innerHTML =
-              `<span style="color:${{topMeta.color}};">${{top.className}}</span> → ${{topMeta.bin}}`;
+              `<span style="color:${{topMeta.color}};">${{top.className}}</span> →${{topMeta.bin}}`;
             for (let i = 0; i < maxPredictions; i++) {{
               const pct = (prediction[i].probability * 100).toFixed(1);
               const meta = binMeta(prediction[i].className);
               labelContainer.childNodes[i].innerHTML =
-                `<div style="margin-bottom:8px;"><strong>${{prediction[i].className}}</strong>: ${{pct}}%
+                `<div style="margin-bottom:8px;"><strong>${{prediction[i].className}}</strong>:${{pct}}%
                  <div style="height:10px;background:#e2e8f0;border-radius:99px;overflow:hidden;">
-                   <div style="height:100%;width:${{pct}}%;background:${{meta.color}};"></div>
+                   <div style="height:100%;width:${{pct}}\%;background:${{meta.color}};"></div>
                  </div></div>`;
             }}
             window.requestAnimationFrame(loop);
@@ -439,9 +453,4 @@ with tab_mit:
 3. Paste your **Teachable Machine shareable URL** (same link used in Tab 2).
 4. Build these blocks:
   - `when green flag clicked` → turn video on & load model URL
-  - `when image classified`:
-    - if label = **`Dry Waste`** → say `"Dry Waste — Put in the Blue Bin"`
-    - if label = **`Wet Waste`** → say `"Wet Waste — Put in the Green Bin"`
-    - if label = **`E-Waste`** → say `"E-Waste — Take to E-Waste Drop-Off"`
-        """
-    )
+  - `when image
