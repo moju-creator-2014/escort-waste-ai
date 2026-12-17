@@ -61,71 +61,100 @@ def match_guide(label: str):
     }
 
 
-def _collect_h5_weight_arrays(h5_group):
+def _load_h5_datasets(h5_path: str):
     import h5py
 
-    arrays = []
+    datasets = []
 
     def visitor(name, obj):
         if isinstance(obj, h5py.Dataset):
-            arrays.append((name.split("/")[-1], np.array(obj)))
-
-    h5_group.visititems(visitor)
-    return arrays
-
-
-def _assign_weights_by_shape(model, h5_path: str):
-    import h5py
+            datasets.append((name, np.array(obj)))
 
     with h5py.File(h5_path, "r") as f:
         root = f["model_weights"] if "model_weights" in f else f
-        saved_arrays = _collect_h5_weight_arrays(root)
+        root.visititems(visitor)
+    return datasets
 
-    used_indices = set()
 
-    def walk_layers(layer):
-        sublayers = getattr(layer, "layers", None)
-        if sublayers:
-            for sub in sublayers:
-                walk_layers(sub)
+def _try_load_weights_into_model(model, h5_path: str) -> bool:
+    datasets = _load_h5_datasets(h5_path)
+    if not datasets:
+        return False
+
+    # Group datasets by parent group path
+    groups = {}
+    for full_name, arr in datasets:
+        parent = full_name.rsplit("/", 1)[0] if "/" in full_name else ""
+        groups.setdefault(parent, []).append(arr)
+
+    used_group_keys = set()
+    matched_any = False
+
+    def apply_to_leaf(layer):
+        nonlocal matched_any
+        w = layer.get_weights()
+        if not w:
             return
+        shapes = [x.shape for x in w]
 
-        current_weights = layer.get_weights()
-        if not current_weights:
-            return
+        # 1. Exact layer name match
+        for g_key, g_arrays in groups.items():
+            if g_key in used_group_keys:
+                continue
+            g_shapes = [a.shape for a in g_arrays]
+            if g_shapes == shapes:
+                try:
+                    layer.set_weights([a.astype(t.dtype) for a, t in zip(g_arrays, w)])
+                    used_group_keys.add(g_key)
+                    matched_any = True
+                    return
+                except Exception:
+                    pass
 
-        matched = []
-        for target_w in current_weights:
-            found_idx = None
-            for idx, (_, arr) in enumerate(saved_arrays):
-                if idx in used_indices:
+        # 2. Match individual arrays by shape
+        new_weights = []
+        used_flat = set()
+        all_items = [(gk, i, a) for gk, arrs in groups.items() for i, a in enumerate(arrs)]
+        for target in w:
+            chosen = None
+            for idx, (gk, i, arr) in enumerate(all_items):
+                if idx in used_flat:
                     continue
-                if arr.shape == target_w.shape:
-                    found_idx = idx
+                if arr.shape == target.shape:
+                    chosen = (idx, arr)
                     break
-            if found_idx is None:
-                for idx, (_, arr) in enumerate(saved_arrays):
-                    if arr.shape == target_w.shape:
-                        found_idx = idx
-                        break
-            if found_idx is not None:
-                used_indices.add(found_idx)
-                matched.append(saved_arrays[found_idx][1].astype(target_w.dtype))
+            if chosen is not None:
+                used_flat.add(chosen[0])
+                new_weights.append(chosen[1].astype(target.dtype))
+                matched_any = True
             else:
-                matched.append(target_w)
+                new_weights.append(target)
 
         try:
-            layer.set_weights(matched)
+            layer.set_weights(new_weights)
         except Exception:
             pass
 
-    walk_layers(model)
+    def walk(layer):
+        sublayers = getattr(layer, "layers", None)
+        if sublayers:
+            for sub in sublayers:
+                walk(sub)
+        else:
+            apply_to_leaf(layer)
+
+    walk(model)
+    return matched_any
 
 
 @st.cache_resource
 def load_local_keras_model(model_path: str, labels_path: str):
     import tensorflow as tf
-    from keras.layers import DepthwiseConv2D, Dense
+    from keras.layers import DepthwiseConv2D, Dense, Dropout, GlobalAveragePooling2D
+
+    with open(labels_path, "r", encoding="utf-8") as f:
+        labels = [line.strip() for line in f.readlines() if line.strip()]
+    num_classes = len(labels) or 4
 
     class CompatDepthwiseConv2D(DepthwiseConv2D):
         def __init__(self, *args, **kwargs):
@@ -134,10 +163,7 @@ def load_local_keras_model(model_path: str, labels_path: str):
 
     custom_objects = {"DepthwiseConv2D": CompatDepthwiseConv2D}
 
-    with open(labels_path, "r", encoding="utf-8") as f:
-        labels = [line.strip() for line in f.readlines() if line.strip()]
-    num_classes = len(labels) or 3
-
+    # Attempt 1: Standard load_model
     try:
         model = tf.keras.models.load_model(
             model_path,
@@ -145,98 +171,69 @@ def load_local_keras_model(model_path: str, labels_path: str):
             custom_objects=custom_objects,
             safe_mode=False,
         )
-    except TypeError:
-        model = tf.keras.models.load_model(
-            model_path,
-            compile=False,
-            custom_objects=custom_objects,
+        test_out = model(np.zeros((1, 224, 224, 3), dtype=np.float32), training=False)
+        test_arr = np.asarray(
+            next(iter(test_out.values())) if isinstance(test_out, dict) else (test_out[0] if isinstance(test_out, (list, tuple)) else test_out)
         )
+        if np.isfinite(test_arr).all():
+            return model, labels, "standard"
     except Exception:
+        pass
+
+    # Attempt 2: Rebuild MobileNetV2 + head and load saved H5 weights cleanly
+    try:
         base = tf.keras.applications.MobileNetV2(
             input_shape=(224, 224, 3),
             include_top=False,
             weights=None,
-            pooling="avg",
         )
-        rebuilt = tf.keras.Sequential([
-            tf.keras.layers.Input(shape=(224, 224, 3)),
-            base,
-            Dense(100, activation="relu"),
-            Dense(num_classes, activation="softmax"),
-        ])
-        _assign_weights_by_shape(rebuilt, model_path)
-        model = rebuilt
+        inputs = tf.keras.Input(shape=(224, 224, 3))
+        x = base(inputs, training=False)
+        x = GlobalAveragePooling2D()(x)
+        x = Dropout(0.2)(x)
+        x = Dense(128, activation="relu")(x)
+        outputs = Dense(num_classes, activation="softmax")(x)
+        rebuilt = tf.keras.Model(inputs, outputs)
+        _try_load_weights_into_model(rebuilt, model_path)
+        return rebuilt, labels, "rebuilt_mobilenetv2"
+    except Exception as exc:
+        raise RuntimeError(f"Unable to load or rebuild Keras model: {exc}") from exc
 
-    return model, labels
 
+def run_keras_prediction(model, data: np.ndarray, num_classes: int) -> np.ndarray:
+    import tensorflow as tf
 
-def _normalize_tensor(out):
+    x = tf.convert_to_tensor(np.nan_to_num(np.asarray(data, dtype=np.float32), nan=0.0), dtype=tf.float32)
+
+    out = model(x, training=False)
     if isinstance(out, dict):
         out = next(iter(out.values()))
     elif isinstance(out, (list, tuple)):
         out = out[0]
-    return out
 
-
-def _safe_probs(arr, num_classes: int) -> np.ndarray:
-    import tensorflow as tf
-
-    probs = arr.numpy() if hasattr(arr, "numpy") else np.asarray(arr, dtype=np.float32)
-    probs = np.nan_to_num(np.asarray(probs, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+    probs = out.numpy() if hasattr(out, "numpy") else np.asarray(out, dtype=np.float32)
+    probs = np.asarray(probs, dtype=np.float32)
     if probs.ndim > 1:
         probs = probs[0]
-    if probs.size != num_classes and num_classes > 0:
+
+    if probs.size != num_classes:
         if probs.size > num_classes:
             probs = probs[:num_classes]
         else:
             probs = np.pad(probs, (0, num_classes - probs.size), mode="constant")
 
-    if not np.isfinite(probs).all() or np.allclose(probs, 0.0):
-        return np.full(max(num_classes, 1), 1.0 / max(num_classes, 1), dtype=np.float32)
-
-    if np.any(probs < 0) or not np.isclose(np.sum(probs), 1.0, atol=1e-2):
-        shifted = probs - np.max(probs)
-        probs = tf.nn.softmax(shifted).numpy().astype(np.float32)
-        probs = np.nan_to_num(probs, nan=1.0 / max(num_classes, 1))
+    if not np.isfinite(probs).all():
+        raise ValueError("Model output contained NaN/Inf values. Re-export the model from Teachable Machine or use the Live Teachable Machine URL tab.")
 
     total = float(np.sum(probs))
-    if total <= 0 or not np.isfinite(total):
-        return np.full(len(probs), 1.0 / max(len(probs), 1), dtype=np.float32)
-    return (probs / total).astype(np.float32)
+    if np.any(probs < 0) or not np.isclose(total, 1.0, atol=1e-2):
+        shifted = probs - np.max(probs)
+        probs = tf.nn.softmax(shifted).numpy().astype(np.float32)
+        total = float(np.sum(probs))
 
-
-def run_keras_prediction(model, data: np.ndarray, num_classes: int = 3) -> np.ndarray:
-    import tensorflow as tf
-
-    x = tf.convert_to_tensor(np.nan_to_num(np.asarray(data, dtype=np.float32), nan=0.0), dtype=tf.float32)
-
-    if isinstance(model, tf.keras.Sequential):
-        current = x
-        for layer in model.layers:
-            if isinstance(layer, tf.keras.layers.InputLayer):
-                continue
-            if isinstance(layer, tf.keras.Model):
-                inp_names = getattr(layer, "input_names", None) or []
-                if len(inp_names) == 1:
-                    try:
-                        out = layer({inp_names[0]: current}, training=False)
-                    except Exception:
-                        out = layer(current, training=False)
-                else:
-                    out = layer(current, training=False)
-            else:
-                try:
-                    out = layer(current, training=False)
-                except TypeError:
-                    out = layer(current)
-
-            current = _normalize_tensor(out)
-
-        return _safe_probs(current, num_classes)
-
-    out = model(x, training=False)
-    out = _normalize_tensor(out)
-    return _safe_probs(out, num_classes)
+    if total > 0 and np.isfinite(total):
+        probs = probs / total
+    return probs
 
 
 if "history" not in st.session_state:
@@ -303,7 +300,9 @@ with tab_python:
         else:
             try:
                 with st.spinner("Running prediction..."):
-                    model, class_names = load_local_keras_model("keras_model.h5", "labels.txt")
+                    model, class_names, load_mode = load_local_keras_model("keras_model.h5", "labels.txt")
+                    if load_mode != "standard":
+                        st.caption("Using rebuilt MobileNetV2 weight loader for Keras 3 compatibility.")
                     img_fit = ImageOps.fit(uploaded_img, (224, 224), Image.Resampling.LANCZOS)
                     data = np.ndarray(shape=(1, 224, 224, 3), dtype=np.float32)
                     data[0] = (np.asarray(img_fit).astype(np.float32) / 127.5) - 1
