@@ -178,10 +178,37 @@ def _normalize_tensor(out):
     return out
 
 
-def run_keras_prediction(model, data: np.ndarray) -> np.ndarray:
+def _safe_probs(arr, num_classes: int) -> np.ndarray:
     import tensorflow as tf
 
-    x = tf.convert_to_tensor(np.asarray(data, dtype=np.float32), dtype=tf.float32)
+    probs = arr.numpy() if hasattr(arr, "numpy") else np.asarray(arr, dtype=np.float32)
+    probs = np.nan_to_num(np.asarray(probs, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+    if probs.ndim > 1:
+        probs = probs[0]
+    if probs.size != num_classes and num_classes > 0:
+        if probs.size > num_classes:
+            probs = probs[:num_classes]
+        else:
+            probs = np.pad(probs, (0, num_classes - probs.size), mode="constant")
+
+    if not np.isfinite(probs).all() or np.allclose(probs, 0.0):
+        return np.full(max(num_classes, 1), 1.0 / max(num_classes, 1), dtype=np.float32)
+
+    if np.any(probs < 0) or not np.isclose(np.sum(probs), 1.0, atol=1e-2):
+        shifted = probs - np.max(probs)
+        probs = tf.nn.softmax(shifted).numpy().astype(np.float32)
+        probs = np.nan_to_num(probs, nan=1.0 / max(num_classes, 1))
+
+    total = float(np.sum(probs))
+    if total <= 0 or not np.isfinite(total):
+        return np.full(len(probs), 1.0 / max(len(probs), 1), dtype=np.float32)
+    return (probs / total).astype(np.float32)
+
+
+def run_keras_prediction(model, data: np.ndarray, num_classes: int = 3) -> np.ndarray:
+    import tensorflow as tf
+
+    x = tf.convert_to_tensor(np.nan_to_num(np.asarray(data, dtype=np.float32), nan=0.0), dtype=tf.float32)
 
     if isinstance(model, tf.keras.Sequential):
         current = x
@@ -205,23 +232,11 @@ def run_keras_prediction(model, data: np.ndarray) -> np.ndarray:
 
             current = _normalize_tensor(out)
 
-        probs = current.numpy() if hasattr(current, "numpy") else np.asarray(current, dtype=np.float32)
-        probs = np.asarray(probs, dtype=np.float32)
-        if probs.ndim > 1:
-            probs = probs[0]
-        if np.any(probs < 0) or not np.isclose(np.sum(probs), 1.0, atol=1e-2):
-            probs = tf.nn.softmax(probs).numpy()
-        return probs
+        return _safe_probs(current, num_classes)
 
     out = model(x, training=False)
     out = _normalize_tensor(out)
-    probs = out.numpy() if hasattr(out, "numpy") else np.asarray(out, dtype=np.float32)
-    probs = np.asarray(probs, dtype=np.float32)
-    if probs.ndim > 1:
-        probs = probs[0]
-    if np.any(probs < 0) or not np.isclose(np.sum(probs), 1.0, atol=1e-2):
-        probs = tf.nn.softmax(probs).numpy()
-    return probs
+    return _safe_probs(out, num_classes)
 
 
 if "history" not in st.session_state:
@@ -292,10 +307,10 @@ with tab_python:
                     img_fit = ImageOps.fit(uploaded_img, (224, 224), Image.Resampling.LANCZOS)
                     data = np.ndarray(shape=(1, 224, 224, 3), dtype=np.float32)
                     data[0] = (np.asarray(img_fit).astype(np.float32) / 127.5) - 1
-                    preds = run_keras_prediction(model, data)
+                    preds = run_keras_prediction(model, data, num_classes=len(class_names))
 
                 ranked = sorted(
-                    [(class_names[i].split(" ", 1)[-1], float(preds[i])) for i in range(len(preds))],
+                    [(class_names[i].split(" ", 1)[-1], float(np.clip(preds[i], 0.0, 1.0))) for i in range(len(class_names))],
                     key=lambda x: x[1],
                     reverse=True,
                 )
@@ -315,7 +330,8 @@ with tab_python:
 
                 st.markdown("**Confidence Breakdown**")
                 for lbl, prob in ranked:
-                    st.progress(min(max(prob, 0.0), 1.0), text=f"{lbl} — {prob * 100:.1f}%")
+                    safe_val = float(np.clip(prob, 0.0, 1.0)) if np.isfinite(prob) else 0.0
+                    st.progress(safe_val, text=f"{lbl} — {safe_val * 100:.1f}%")
 
                 st.session_state.history.insert(0, {
                     "Time": datetime.datetime.now().strftime("%H:%M:%S"),
