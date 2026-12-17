@@ -1,0 +1,4 @@
+0 Dry waste
+1 Wet waste
+2 E - Waste
+3 Not a waste
