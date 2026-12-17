@@ -62,4 +62,4 @@ parts = [
     "  msg.innerText = 'Connecting AI model and camera...';",
     "  try {",
     "    tmModel = await tmImage.load(TM_MODEL_URL + 'model.json', TM_MODEL_URL + 'metadata.json');",
-    "    tmCount = tmModel.getTotalClasses();",
+    "    tmCount = tmModel.getTotalClasses();", ]
