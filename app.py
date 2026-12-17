@@ -15,7 +15,7 @@ st.set_page_config(
 )
 
 # Put your actual Teachable Machine shareable URL here once before publishing
-DEFAULT_TM_URL = "https://teachablemachine.withgoogle.com/models/YOUR_MODEL_ID/"
+DEFAULT_TM_URL = https://teachablemachine.withgoogle.com/models/vshAjIaE_/
 
 st.title("♻️ EcoSort AI — Dry, Wet & E-Waste Identifier")
 st.caption("Dry Waste (Blue Bin) • Wet Waste (Green Bin) • E-Waste (Special Drop-Off)")
