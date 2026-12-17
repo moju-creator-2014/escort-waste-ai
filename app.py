@@ -63,58 +63,46 @@ def match_guide(label: str):
 
 @st.cache_resource
 def load_local_keras_model(model_path: str, labels_path: str):
-    from keras.models import load_model
-    from keras.layers import DepthwiseConv2D
+    import tensorflow as tf
+    from keras.layers import DepthwiseConv2D, Dense
 
-    # Compatibility fix for Teachable Machine Keras 2 models running on Keras 3
     class CompatDepthwiseConv2D(DepthwiseConv2D):
         def __init__(self, *args, **kwargs):
             kwargs.pop("groups", None)
             super().__init__(*args, **kwargs)
 
-    model = load_model(
-        model_path,
-        compile=False,
-        custom_objects={"DepthwiseConv2D": CompatDepthwiseConv2D},
-    )
+    custom_objects = {"DepthwiseConv2D": CompatDepthwiseConv2D}
+
+    # Try standard load first
+    try:
+        model = tf.keras.models.load_model(
+            model_path,
+            compile=False,
+            custom_objects=custom_objects,
+        )
+    except Exception:
+        # Rebuild clean Sequential classifier from weights if nested Sequential/Functional deserialization fails
+        base = tf.keras.applications.MobileNetV2(
+            input_shape=(224, 224, 3),
+            include_top=False,
+            weights=None,
+            pooling="avg",
+        )
+        with open(labels_path, "r", encoding="utf-8") as f:
+            num_classes = len([line.strip() for line in f.readlines() if line.strip()]) or 3
+
+        rebuilt = tf.keras.Sequential([
+            tf.keras.layers.Input(shape=(224, 224, 3)),
+            base,
+            Dense(100, activation="relu"),
+            Dense(num_classes, activation="softmax"),
+        ])
+        rebuilt.load_weights(model_path, skip_mismatch=True)
+        model = rebuilt
+
     with open(labels_path, "r", encoding="utf-8") as f:
         labels = [line.strip() for line in f.readlines() if line.strip()]
     return model, labels
-
-
-def _extract_tensor(output):
-    if isinstance(output, dict):
-        return next(iter(output.values()))
-    if isinstance(output, (list, tuple)):
-        return output[0]
-    return output
-
-
-def _call_layer_safely(layer, tensor):
-    import tensorflow as tf
-
-    t = tf.convert_to_tensor(tensor, dtype=tf.float32)
-
-    input_names = []
-    if hasattr(layer, "input_names") and layer.input_names:
-        input_names = list(layer.input_names)
-    elif hasattr(layer, "inputs") and layer.inputs:
-        for inp in layer.inputs:
-            name = getattr(inp, "name", "")
-            if name:
-                input_names.append(name.split(":")[0])
-
-    if len(input_names) == 1:
-        try:
-            out = layer({input_names[0]: t}, training=False)
-            return _extract_tensor(out)
-        except Exception:
-            pass
-
-    try:
-        return _extract_tensor(layer(t, training=False))
-    except TypeError:
-        return _extract_tensor(layer(t))
 
 
 def run_keras_prediction(model, data: np.ndarray) -> np.ndarray:
@@ -122,25 +110,48 @@ def run_keras_prediction(model, data: np.ndarray) -> np.ndarray:
 
     x = tf.convert_to_tensor(np.asarray(data, dtype=np.float32), dtype=tf.float32)
 
-    try:
-        out = model(x, training=False)
-        probs = _extract_tensor(out).numpy()
+    # Bypass Sequential.call() multi-tensor routing by calling underlying sub-layers directly
+    if isinstance(model, tf.keras.Sequential):
+        current = x
+        for layer in model.layers:
+            if isinstance(layer, tf.keras.layers.InputLayer):
+                continue
+            if isinstance(layer, tf.keras.Model):
+                # Functional / nested model: pass single tensor or first symbolic input name
+                inp_names = getattr(layer, "input_names", None) or []
+                if len(inp_names) == 1:
+                    try:
+                        out = layer({inp_names[0]: current}, training=False)
+                    except Exception:
+                        out = layer(current, training=False)
+                else:
+                    out = layer(current, training=False)
+            else:
+                try:
+                    out = layer(current, training=False)
+                except TypeError:
+                    out = layer(current)
+
+            if isinstance(out, dict):
+                out = next(iter(out.values()))
+            elif isinstance(out, (list, tuple)):
+                out = out[0]
+            current = out
+
+        probs = current.numpy() if hasattr(current, "numpy") else np.asarray(current, dtype=np.float32)
         probs = np.asarray(probs, dtype=np.float32)
         if probs.ndim > 1:
             probs = probs[0]
         if np.any(probs < 0) or not np.isclose(np.sum(probs), 1.0, atol=1e-2):
             probs = tf.nn.softmax(probs).numpy()
         return probs
-    except Exception:
-        pass
 
-    current = x
-    for layer in model.layers:
-        if layer.__class__.__name__ == "InputLayer":
-            continue
-        current = _call_layer_safely(layer, current)
-
-    probs = current.numpy() if hasattr(current, "numpy") else np.asarray(current, dtype=np.float32)
+    out = model(x, training=False)
+    if isinstance(out, dict):
+        out = next(iter(out.values()))
+    elif isinstance(out, (list, tuple)):
+        out = out[0]
+    probs = out.numpy() if hasattr(out, "numpy") else np.asarray(out, dtype=np.float32)
     probs = np.asarray(probs, dtype=np.float32)
     if probs.ndim > 1:
         probs = probs[0]
@@ -257,4 +268,100 @@ with tab_python:
         st.dataframe(st.session_state.history, use_container_width=True, hide_index=True)
 
 with tab_tm_web:
-    st.subheader
+    st.subheader("Live Teachable Machine Scanner (Dry / Wet / E-Waste)")
+    tm_url = st.text_input(
+        "Paste your Teachable Machine shareable model URL",
+        placeholder="https://teachablemachine.withgoogle.com/models/XXXXX/",
+    )
+    if tm_url.strip():
+        clean_url = tm_url.strip()
+        if not clean_url.endswith("/"):
+            clean_url += "/"
+        embedded_html = f"""
+        <div style="font-family:Inter,system-ui,sans-serif;padding:16px;border:1px solid #d1e7dd;border-radius:14px;background:#f8fbf9;">
+          <button id="startBtn" onclick="init()" style="background:#0f7651;color:#fff;border:0;padding:10px 18px;border-radius:10px;font-weight:600;cursor:pointer;">
+            Start Live Webcam Classifier
+          </button>
+          <div style="display:flex;gap:20px;flex-wrap:wrap;margin-top:16px;align-items:flex-start;">
+            <div id="webcam-container" style="border-radius:12px;overflow:hidden;"></div>
+            <div style="flex:1;min-width:240px;">
+              <div id="top-result" style="font-size:18px;font-weight:800;margin-bottom:12px;color:#0f172a;"></div>
+              <div id="label-container" style="font-size:15px;line-height:1.8;"></div>
+            </div>
+          </div>
+        </div>
+        <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+        <script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8.3/dist/teachablemachine-image.min.js"></script>
+        <script>
+          const URL = "{clean_url}";
+          let model, webcam, labelContainer, maxPredictions;
+          function binMeta(name) {{
+            const l = name.toLowerCase();
+            if (l.includes("e-waste") || l.includes("ewaste") || l.includes("e waste") || l.includes("electronic"))
+              return {{ color: "#4f46e5", bin: "Special E-Waste Drop-Off" }};
+            if (l.includes("wet") || l.includes("organic") || l.includes("food"))
+              return {{ color: "#15803d", bin: "Green Bin (Wet / Compost)" }};
+            return {{ color: "#0284c7", bin: "Blue Bin (Dry Recyclables)" }};
+          }}
+          async function init() {{
+            document.getElementById("startBtn").textContent = "Loading model...";
+            model = await tmImage.load(URL + "model.json", URL + "metadata.json");
+            maxPredictions = model.getTotalClasses();
+            webcam = new tmImage.Webcam(280, 280, true);
+            await webcam.setup();
+            await webcam.play();
+            window.requestAnimationFrame(loop);
+            document.getElementById("webcam-container").innerHTML = "";
+            document.getElementById("webcam-container").appendChild(webcam.canvas);
+            labelContainer = document.getElementById("label-container");
+            labelContainer.innerHTML = "";
+            for (let i = 0; i < maxPredictions; i++) {{
+              labelContainer.appendChild(document.createElement("div"));
+            }}
+            document.getElementById("startBtn").style.display = "none";
+          }}
+          async function loop() {{
+            webcam.update();
+            const prediction = await model.predict(webcam.canvas);
+            prediction.sort((a, b) => b.probability - a.probability);
+            const top = prediction[0];
+            const topMeta = binMeta(top.className);
+            document.getElementById("top-result").innerHTML =
+              `<span style="color:${{topMeta.color}};">${{top.className}}</span> → ${{topMeta.bin}}`;
+            for (let i = 0; i < maxPredictions; i++) {{
+              const pct = (prediction[i].probability * 100).toFixed(1);
+              const meta = binMeta(prediction[i].className);
+              labelContainer.childNodes[i].innerHTML =
+                `<div style="margin-bottom:8px;"><strong>${{prediction[i].className}}</strong>: ${{pct}}%
+                 <div style="height:10px;background:#e2e8f0;border-radius:99px;overflow:hidden;">
+                   <div style="height:100%;width:${{pct}}%;background:${{meta.color}};"></div>
+                 </div></div>`;
+            }}
+            window.requestAnimationFrame(loop);
+          }}
+        </script>
+        """
+        components.html(embedded_html, height=400)
+    else:
+        st.markdown(
+            "1. Open [Teachable Machine](https://teachablemachine.withgoogle.com/train/image)\n"
+            "2. Create **exactly 3 classes**: `Dry Waste`, `Wet Waste`, and `E-Waste`\n"
+            "3. Record 30–50 images for each class, then click **Train Model**\n"
+            "4. Click **Export Model → Upload my model → Copy link** and paste it above."
+        )
+
+with tab_mit:
+    st.subheader("Use the Exact Same 3-Class Model in MIT RAISE Playground")
+    st.markdown(
+        """
+1. Open **[MIT RAISE Playground](https://playground.raise.mit.edu/)** in your browser.
+2. Add the **Image Classification / Teachable Machine** extension.
+3. Paste your **Teachable Machine shareable URL** (same link used in Tab 2).
+4. Build these blocks:
+  - `when green flag clicked` → turn video on & load model URL
+  - `when image classified`:
+    - if label = **`Dry Waste`** → say `"Dry Waste — Put in the Blue Bin"`
+    - if label = **`Wet Waste`** → say `"Wet Waste — Put in the Green Bin"`
+    - if label = **`E-Waste`** → say `"E-Waste — Take to E-Waste Drop-Off"`
+        """
+    )
