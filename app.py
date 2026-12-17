@@ -1,4 +1,5 @@
 import os
+import re
 import datetime
 import streamlit as st
 import streamlit.components.v1 as components
@@ -35,6 +36,7 @@ WASTE_GUIDE = {
     },
 }
 
+
 def match_guide(label: str):
     low = label.lower()
     if any(k in low for k in ["no waste", "nothing", "background", "none", "empty", "human", "person"]):
@@ -59,6 +61,7 @@ def match_guide(label: str):
         "tip": "Train 30–50 photos per class in good lighting for the best accuracy.",
     }
 
+
 @st.cache_resource
 def load_local_keras_model(model_path: str, labels_path: str):
     from keras.models import load_model
@@ -78,6 +81,58 @@ def load_local_keras_model(model_path: str, labels_path: str):
     with open(labels_path, "r", encoding="utf-8") as f:
         labels = [line.strip() for line in f.readlines() if line.strip()]
     return model, labels
+
+
+def _extract_tensor(output):
+    if isinstance(output, dict):
+        return next(iter(output.values()))
+    if isinstance(output, (list, tuple)):
+        return output[0]
+    return output
+
+
+def run_keras_prediction(model, data: np.ndarray) -> np.ndarray:
+    x = np.asarray(data, dtype=np.float32)
+    try:
+        preds = model.predict(x, verbose=0)
+        return np.asarray(preds, dtype=np.float32)[0]
+    except Exception as first_exc:
+        err_msg = str(first_exc)
+        # Fallback 1: Try dict input if a specific key name is mentioned in the error
+        key_match = re.search(r"keys\s*\[\s*['\"]([^'\"]+)['\"]\s*\]", err_msg)
+        if key_match:
+            input_key = key_match.group(1)
+            try:
+                preds = model.predict({input_key: x}, verbose=0)
+                return np.asarray(preds, dtype=np.float32)[0]
+            except Exception:
+                pass
+
+        # Fallback 2: Step through layers with a single tensor to avoid multi-tensor Sequential call bugs
+        try:
+            import tensorflow as tf
+
+            current = tf.convert_to_tensor(x, dtype=tf.float32)
+            for layer in model.layers:
+                # Skip standalone InputLayer if already feeding tensor
+                if layer.__class__.__name__ == "InputLayer":
+                    continue
+                try:
+                    current = _extract_tensor(layer(current, training=False))
+                except TypeError:
+                    current = _extract_tensor(layer(current))
+
+            probs = current.numpy() if hasattr(current, "numpy") else np.asarray(current, dtype=np.float32)
+            probs = np.asarray(probs, dtype=np.float32)
+            if probs.ndim > 1:
+                probs = probs[0]
+            # Apply softmax if logits don't already look like probabilities
+            if np.any(probs < 0) or not np.isclose(np.sum(probs), 1.0, atol=1e-2):
+                probs = tf.nn.softmax(probs).numpy()
+            return probs
+        except Exception:
+            raise first_exc
+
 
 if "history" not in st.session_state:
     st.session_state.history = []
@@ -145,7 +200,7 @@ with tab_python:
                 data = np.ndarray(shape=(1, 224, 224, 3), dtype=np.float32)
                 data[0] = (np.asarray(img_fit).astype(np.float32) / 127.5) - 1
 
-                preds = model.predict(data)[0]
+                preds = run_keras_prediction(model, data)
                 ranked = sorted(
                     [(class_names[i].split(" ", 1)[-1], float(preds[i])) for i in range(len(preds))],
                     key=lambda x: x[1],
@@ -273,14 +328,14 @@ with tab_mit:
     st.subheader("Use the Exact Same 3-Class Model in MIT RAISE Playground")
     st.markdown(
         """
-        1. Open **[MIT RAISE Playground](https://playground.raise.mit.edu/)** in your browser.
-        2. Add the **Image Classification / Teachable Machine** extension.
-        3. Paste your **Teachable Machine shareable URL** (same link used in Tab 2).
-        4. Build these blocks:
-           - `when green flag clicked` → turn video on & load model URL
-           - `when image classified`:
-             - if label = **`Dry Waste`** → say `"Dry Waste — Put in the Blue Bin"`
-             - if label = **`Wet Waste`** → say `"Wet Waste — Put in the Green Bin"`
-             - if label = **`E-Waste`** → say `"E-Waste — Take to E-Waste Drop-Off"`
+1. Open **[MIT RAISE Playground](https://playground.raise.mit.edu/)** in your browser.
+2. Add the **Image Classification / Teachable Machine** extension.
+3. Paste your **Teachable Machine shareable URL** (same link used in Tab 2).
+4. Build these blocks:
+  - `when green flag clicked` → turn video on & load model URL
+  - `when image classified`:
+    - if label = **`Dry Waste`** → say `"Dry Waste — Put in the Blue Bin"`
+    - if label = **`Wet Waste`** → say `"Wet Waste — Put in the Green Bin"`
+    - if label = **`E-Waste`** → say `"E-Waste — Take to E-Waste Drop-Off"`
         """
     )
