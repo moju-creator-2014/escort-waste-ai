@@ -37,6 +37,14 @@ WASTE_GUIDE = {
 
 def match_guide(label: str):
     low = label.lower()
+    if any(k in low for k in ["no waste", "nothing", "background", "none", "empty", "human", "person"]):
+        return "No Waste Detected", {
+            "bin": "No Bin Needed",
+            "color": "#64748b",
+            "examples": "Empty room, desk, or person without waste",
+            "advice": "Hold a waste item clearly in front of the camera to identify its bin.",
+            "tip": "Good lighting and holding the item steady improves accuracy.",
+        }
     if any(k in low for k in ["e-waste", "ewaste", "e waste", "electronic", "battery", "cable", "phone", "charger", "pcb", "circuit"]):
         return "E-Waste", WASTE_GUIDE["E-Waste"]
     if any(k in low for k in ["wet", "organic", "food", "compost", "peel", "banana", "vegetable", "fruit", "bio"]):
@@ -54,7 +62,19 @@ def match_guide(label: str):
 @st.cache_resource
 def load_local_keras_model(model_path: str, labels_path: str):
     from keras.models import load_model
-    model = load_model(model_path, compile=False)
+    from keras.layers import DepthwiseConv2D
+
+    # Compatibility fix for Teachable Machine Keras 2 models running on Keras 3
+    class CompatDepthwiseConv2D(DepthwiseConv2D):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("groups", None)
+            super().__init__(*args, **kwargs)
+
+    model = load_model(
+        model_path,
+        compile=False,
+        custom_objects={"DepthwiseConv2D": CompatDepthwiseConv2D},
+    )
     with open(labels_path, "r", encoding="utf-8") as f:
         labels = [line.strip() for line in f.readlines() if line.strip()]
     return model, labels
