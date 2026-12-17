@@ -7,8 +7,8 @@ st.set_page_config(
     layout="wide",
 )
 
-# Replace this default URL anytime if you train a new Teachable Machine model
-DEFAULT_TM_URL = "https://teachablemachine.withgoogle.com/models/XXXXX/"
+# Put your actual Teachable Machine shareable URL here once before publishing
+DEFAULT_TM_URL = "https://teachablemachine.withgoogle.com/models/YOUR_MODEL_ID/"
 
 st.title("♻️ EcoSort AI — Dry, Wet & E-Waste Identifier")
 st.caption("Dry Waste (Blue Bin) • Wet Waste (Green Bin) • E-Waste (Special Drop-Off)")
@@ -21,23 +21,16 @@ with c2:
 with c3:
     st.warning("**E-Waste → Special Drop-Off**\n\nPhones, cables, batteries & electronics")
 
-with st.expander("Optional: Change Model URL"):
-    custom_url = st.text_input(
-        "Teachable Machine shareable model URL",
-        value=DEFAULT_TM_URL,
-        placeholder="https://teachablemachine.withgoogle.com/models/XXXXX/",
-    )
-
-clean_url = (custom_url or DEFAULT_TM_URL).strip()
+clean_url = DEFAULT_TM_URL.strip()
 if not clean_url.endswith("/"):
     clean_url = clean_url + "/"
 
 html_code = (
     '<div style="font-family:Inter,system-ui,-apple-system,sans-serif;padding:18px;border:1px solid #bbf7d0;border-radius:14px;background:#f0fdf4;color:#0f172a;">'
-    '<button id="startBtn" onclick="init()" style="padding:10px 18px;border:0;border-radius:9px;background:#15803d;color:#ffffff;font-weight:700;font-size:14px;cursor:pointer;">'
+    '<button id="startBtn" onclick="init()" style="padding:11px 20px;border:0;border-radius:9px;background:#15803d;color:#ffffff;font-weight:700;font-size:15px;cursor:pointer;">'
     "Start Webcam"
     "</button>"
-    '<div id="statusMsg" style="margin-top:10px;font-weight:600;color:#166534;"></div>'
+    '<div id="statusMsg" style="margin-top:10px;font-weight:600;color:#166534;">Ready — tap Start Webcam to scan waste</div>'
     '<div style="display:flex;gap:22px;flex-wrap:wrap;margin-top:14px;align-items:flex-start;">'
     '<div id="webcam-container" style="border-radius:12px;overflow:hidden;border:2px solid #86efac;background:#ffffff;"></div>'
     '<div id="label-container" style="flex:1;min-width:250px;background:#ffffff;padding:14px 16px;border-radius:12px;border:1px solid #dcfce7;font-size:16px;line-height:1.9;"></div>'
@@ -59,8 +52,8 @@ html_code = (
     '  return { color: "#475569", bar: "#64748b" };'
     "}"
     "async function init() {"
-    '  document.getElementById("startBtn").innerText = "Loading model...";'
-    '  document.getElementById("statusMsg").innerText = "Connecting to Teachable Machine model...";'
+    '  document.getElementById("startBtn").innerText = "Loading scanner...";'
+    '  document.getElementById("statusMsg").innerText = "Loading AI model and camera...";'
     "  try {"
     '    model = await tmImage.load(URL + "model.json", URL + "metadata.json");'
     "    maxPredictions = model.getTotalClasses();"
@@ -70,35 +63,10 @@ html_code = (
     "    window.requestAnimationFrame(loop);"
     '    document.getElementById("webcam-container").innerHTML = "";'
     '    document.getElementById("webcam-container").appendChild(webcam.canvas);'
-    "    labelContainer = document.getElementById('label-container');"
+    '    labelContainer = document.getElementById("label-container");'
     '    labelContainer.innerHTML = "";'
     "    for (let i = 0; i < maxPredictions; i++) {"
     '      labelContainer.appendChild(document.createElement("div"));'
     "    }"
     '    document.getElementById("startBtn").style.display = "none";'
-    '    document.getElementById("statusMsg").innerText = "Live scanner active";'
-    "  } catch (e) {"
-    '    document.getElementById("startBtn").innerText = "Start Webcam";'
-    '    document.getElementById("statusMsg").innerHTML = "<span style=\\"color:#b91c1c;font-weight:700;\\">Could not load model URL. Open Optional: Change Model URL above and paste your valid Teachable Machine link.</span>";'
-    "  }"
-    "}"
-    "async function loop() {"
-    "  webcam.update();"
-    "  const prediction = await model.predict(webcam.canvas);"
-    "  for (let i = 0; i < maxPredictions; i++) {"
-    "    const p = prediction[i];"
-    "    const pct = (p.probability * 100).toFixed(1);"
-    "    const stStyle = styleForClass(p.className);"
-    "    labelContainer.childNodes[i].innerHTML ="
-    '      "<div style=\\"margin-bottom:8px;\\">" +'
-    '      "<span style=\\"color:" + stStyle.color + ";font-weight:800;font-size:16px;\\">" + p.className + ": " + pct + "%</span>" +'
-    '      "<div style=\\"height:9px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-top:3px;\\">" +'
-    '      "<div style=\\"height:100%;width:" + pct + "%;background:" + stStyle.bar + ";\\"></div>" +'
-    '      "</div></div>";'
-    "  }"
-    "  window.requestAnimationFrame(loop);"
-    "}"
-    "</script>"
-)
-
-components.html(html_code, height=430)
+    '    document.get
