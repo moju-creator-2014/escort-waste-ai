@@ -113,3 +113,6 @@ html_code = """
     } catch (err) {
       btn.innerText = "Start Webcam";
       msg.innerText = "Could not start camera or load model. Check camera permission
+      """.replace("__MODEL_URL__", model_url)
+
+components.html(html_code, height=500)
