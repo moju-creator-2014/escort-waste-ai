@@ -32,6 +32,7 @@ html_code = """
   <div id="statusMsg" style="margin-top:10px;font-weight:700;color:#166534;">
     Ready — tap Start Webcam to scan waste
   </div>
+  <div id="topResult" style="display:none;margin-top:12px;padding:12px 16px;border-radius:10px;border:2px solid #86efac;background:#ffffff;font-size:20px;font-weight:800;"></div>
   <div style="display:flex;gap:22px;flex-wrap:wrap;margin-top:14px;align-items:flex-start;">
     <div id="webcam-container" style="border-radius:12px;overflow:hidden;border:2px solid #86efac;background:#ffffff;"></div>
     <div id="label-container" style="flex:1;min-width:250px;background:#ffffff;padding:14px 16px;border-radius:12px;border:1px solid #dcfce7;"></div>
@@ -55,6 +56,20 @@ html_code = """
       return ["#0369a1", "#0284c7"];
     }
     return ["#475569", "#64748b"];
+  }
+
+  function getBinTip(name) {
+    const s = String(name || "").toLowerCase();
+    if (s.includes("e-waste") || s.includes("ewaste") || s.includes("electronic") || s.includes("battery") || s.includes("cable")) {
+      return " → Special Drop-Off";
+    }
+    if (s.includes("wet") || s.includes("organic") || s.includes("food") || s.includes("compost") || s.includes("peel")) {
+      return " → Green Bin";
+    }
+    if (s.includes("dry") || s.includes("plastic") || s.includes("paper") || s.includes("cardboard") || s.includes("metal") || s.includes("glass")) {
+      return " → Blue Bin";
+    }
+    return "";
   }
 
   async function init() {
@@ -97,29 +112,4 @@ html_code = """
       window.requestAnimationFrame(loop);
     } catch (err) {
       btn.innerText = "Start Webcam";
-      msg.innerText = "Could not start camera or load model. Check camera permission and model URL.";
-      msg.style.color = "#b91c1c";
-    }
-  }
-
-  async function loop() {
-    webcam.update();
-    const predictions = await model.predict(webcam.canvas);
-    for (let i = 0; i < maxPredictions; i++) {
-      const p = predictions[i];
-      const pct = (p.probability * 100).toFixed(1);
-      const [textCol, fillCol] = getColors(p.className);
-      const row = labelContainer.childNodes[i];
-      const labelEl = row.childNodes[0];
-      const barFill = row.childNodes[1].childNodes[0];
-      labelEl.innerText = p.className + ": " + pct + "%";
-      labelEl.style.color = textCol;
-      barFill.style.width = pct + "%";
-      barFill.style.background = fillCol;
-    }
-    window.requestAnimationFrame(loop);
-  }
-</script>
-""".replace("__MODEL_URL__", model_url)
-
-components.html(html_code, height=430)
+      msg.innerText = "Could not start camera or load model. Check camera permission
