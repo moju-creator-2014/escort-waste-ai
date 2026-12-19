@@ -7,7 +7,7 @@ st.set_page_config(
     layout="wide",
 )
 
-DEFAULT_TM_URL = "https://teachablemachine.withgoogle.com/models/vshAjIaE_/"
+DEFAULT_TM_URL = "https://teachablemachine.withgoogle.com/models/NHMVuMqCh/"
 
 st.title("♻️ EcoSort AI — Dry, Wet & E-Waste Identifier")
 st.caption("Dry Waste (Blue Bin) • Wet Waste (Green Bin) • E-Waste (Special Drop-Off)")
