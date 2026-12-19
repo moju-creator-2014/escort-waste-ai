@@ -45,7 +45,9 @@ html_code = """
     <div id="webcam-container" style="width:280px;min-height:280px;display:flex;align-items:center;justify-content:center;border-radius:12px;overflow:hidden;border:2px solid #86efac;background:#ffffff;color:#64748b;font-size:14px;">
       No image or camera active
     </div>
-    <div id="label-container" style="flex:1;min-width:250px;background:#ffffff;padding:14px 16px;border-radius:12px;border:1px solid #dcfce7;"></div>
+    <div id="label-container" style="flex:1;min-width:250px;background:#ffffff;padding:18px 20px;border-radius:12px;border:1px solid #dcfce7;">
+      <div style="color:#64748b;font-size:15px;">Top prediction will appear here.</div>
+    </div>
   </div>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
@@ -59,64 +61,53 @@ html_code = """
   function getColors(name) {
     const s = String(name || "").toLowerCase();
     if (s.includes("e-waste") || s.includes("ewaste") || s.includes("electronic") || s.includes("battery") || s.includes("cable")) {
-      return ["#4338ca", "#4f46e5"];
+      return ["#4338ca", "#4f46e5", "#eef2ff"];
     }
     if (s.includes("wet") || s.includes("organic") || s.includes("food") || s.includes("compost") || s.includes("peel")) {
-      return ["#15803d", "#16a34a"];
+      return ["#15803d", "#16a34a", "#f0fdf4"];
     }
     if (s.includes("dry") || s.includes("plastic") || s.includes("paper") || s.includes("cardboard") || s.includes("metal") || s.includes("glass")) {
-      return ["#0369a1", "#0284c7"];
+      return ["#0369a1", "#0284c7", "#f0f9ff"];
     }
-    return ["#475569", "#64748b"];
-  }
-
-  function buildBars(count) {
-    labelContainer = document.getElementById("label-container");
-    labelContainer.innerHTML = "";
-    for (let i = 0; i < count; i++) {
-      const row = document.createElement("div");
-      row.style.marginBottom = "10px";
-      const labelEl = document.createElement("div");
-      labelEl.style.fontWeight = "800";
-      labelEl.style.fontSize = "16px";
-      const barTrack = document.createElement("div");
-      barTrack.style.height = "10px";
-      barTrack.style.background = "#e2e8f0";
-      barTrack.style.borderRadius = "999px";
-      barTrack.style.overflow = "hidden";
-      barTrack.style.marginTop = "4px";
-      const barFill = document.createElement("div");
-      barFill.style.height = "100%";
-      barFill.style.width = "0%";
-      barTrack.appendChild(barFill);
-      row.appendChild(labelEl);
-      row.appendChild(barTrack);
-      labelContainer.appendChild(row);
-    }
+    return ["#334155", "#64748b", "#f8fafc"];
   }
 
   async function ensureModelLoaded() {
     if (!model) {
       model = await tmImage.load(MODEL_URL + "model.json", MODEL_URL + "metadata.json");
       maxPredictions = model.getTotalClasses();
-      buildBars(maxPredictions);
+      labelContainer = document.getElementById("label-container");
     }
   }
 
   async function renderPredictions(source) {
     const predictions = await model.predict(source);
-    for (let i = 0; i < maxPredictions; i++) {
-      const p = predictions[i];
-      const pct = (p.probability * 100).toFixed(1);
-      const [textCol, fillCol] = getColors(p.className);
-      const row = labelContainer.childNodes[i];
-      const labelEl = row.childNodes[0];
-      const barFill = row.childNodes[1].childNodes[0];
-      labelEl.innerText = p.className + ": " + pct + "%";
-      labelEl.style.color = textCol;
-      barFill.style.width = pct + "%";
-      barFill.style.background = fillCol;
+    let top = predictions[0];
+    for (let i = 1; i < predictions.length; i++) {
+      if (predictions[i].probability > top.probability) {
+        top = predictions[i];
+      }
     }
+
+    const pct = (top.probability * 100).toFixed(1);
+    const [textCol, fillCol, bgCol] = getColors(top.className);
+
+    labelContainer.innerHTML = `
+      <div style="padding:16px;border-radius:12px;background:${bgCol};border:2px solid ${fillCol};">
+        <div style="font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#475569;">
+          Majority Match
+        </div>
+        <div style="margin-top:4px;font-size:28px;font-weight:800;color:${textCol};">
+          ${top.className}
+        </div>
+        <div style="margin-top:8px;font-size:20px;font-weight:700;color:#0f172a;">
+          ${pct}%
+        </div>
+        <div style="height:12px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-top:10px;">
+          <div style="height:100%;width:${pct}%;background:${fillCol};"></div>
+        </div>
+      </div>
+    `;
   }
 
   async function init() {
@@ -220,4 +211,4 @@ html_code = """
 </script>
 """.replace("__MODEL_URL__", model_url)
 
-components.html(html_code, height=460)
+components.html(html_code, height=430)
